@@ -1,0 +1,683 @@
+-- ChargerDrive: LocalScript in StarterPlayer > StarterPlayerScripts
+-- Controls, camera, HUD and spinning wheels. The car itself is driven by ChargerWeld on the server.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local GuiService = game:GetService("GuiService")
+
+-- arrows (touch devices)
+local CONFIG = {
+	showDebug = true, -- line showing what the server is receiving, set false once you're happy
+	arrowSize = 72,
+	arrowGap = 8,
+	arrowMargin = 18,
+	arrowBottom = 20,
+	arrowTextSize = 30,
+	arrowTransparency = 0.35,
+	arrowPressedTransparency = 0.05,
+}
+
+local localPlayer = Players.LocalPlayer
+local MPH_PER_METER_PER_SECOND = 2.23694
+
+local CAMERA_MODES = {
+	{ distance = 6.4, height = 0.75, pitch = math.rad(-11) },
+	{ distance = 9.0, height = 0.95, pitch = math.rad(-14) },
+	{ hood = true },
+}
+
+local session = nil
+local scriptConnections = {}
+
+if _G.ChargerDriveStop then
+	_G.ChargerDriveStop()
+end
+
+local function sign(value)
+	if value > 0 then
+		return 1
+	elseif value < 0 then
+		return -1
+	end
+	return 0
+end
+local function wrapAngle(angle)
+	return (angle + math.pi) % (2 * math.pi) - math.pi
+end
+
+local function headingOf(vector)
+	return math.atan2(-vector.X, -vector.Z)
+end
+local function normalizedName(instance)
+	return (string.gsub(string.lower(instance.Name), "[%s_%-%.]", ""))
+end
+
+local function readInput(state)
+	local forwardInput, reverseInput, steerInput, handbrake = 0, 0, 0, false
+	if UserInputService:GetFocusedTextBox() then
+		return 0, 0, 0, false
+	end
+
+	if UserInputService:IsKeyDown(Enum.KeyCode.W) or UserInputService:IsKeyDown(Enum.KeyCode.Up) then
+		forwardInput = 1
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.S) or UserInputService:IsKeyDown(Enum.KeyCode.Down) then
+		reverseInput = 1
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.D) or UserInputService:IsKeyDown(Enum.KeyCode.Right) then
+		steerInput += 1
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.A) or UserInputService:IsKeyDown(Enum.KeyCode.Left) then
+		steerInput -= 1
+	end
+	if UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+		handbrake = true
+	end
+
+	for _, input in UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1) do
+		if input.KeyCode == Enum.KeyCode.ButtonR2 and input.Position.Z > 0.05 then
+			forwardInput = math.max(forwardInput, input.Position.Z)
+		elseif input.KeyCode == Enum.KeyCode.ButtonL2 and input.Position.Z > 0.05 then
+			reverseInput = math.max(reverseInput, input.Position.Z)
+		elseif input.KeyCode == Enum.KeyCode.Thumbstick1 and math.abs(input.Position.X) > 0.12 then
+			local amount = (math.abs(input.Position.X) - 0.12) / 0.88
+			steerInput = sign(input.Position.X) * math.clamp(amount, 0, 1) ^ 1.35
+		end
+	end
+	if UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR1) then
+		handbrake = true
+	end
+
+	-- on-screen arrows
+	local pressed = {}
+	for _, button in state.holds do
+		pressed[button.Name] = true
+	end
+	if pressed.gas then
+		forwardInput = 1
+	end
+	if pressed.brake then
+		reverseInput = 1
+	end
+	if pressed.left or pressed.right then
+		steerInput = (if pressed.right then 1 else 0) - (if pressed.left then 1 else 0)
+	end
+	if pressed.handbrake then
+		handbrake = true
+	end
+
+	return forwardInput, reverseInput, math.clamp(steerInput, -1, 1), handbrake
+end
+
+-- the server publishes the car's measurements on the seat
+local function readRig(seat)
+	if not seat:GetAttribute("CarReady") then
+		return nil
+	end
+	local wheels = {}
+	for index = 1, 4 do
+		wheels[index] = {
+			front = index <= 2,
+			center = seat:GetAttribute("Wheel" .. index),
+			radius = seat:GetAttribute("Radius" .. index),
+		}
+	end
+	return {
+		seatToChassis = CFrame.fromMatrix(
+			seat:GetAttribute("ChassisPosition"),
+			seat:GetAttribute("ChassisRight"),
+			seat:GetAttribute("ChassisUp")
+		),
+		studsPerMeter = seat:GetAttribute("StudsPerMeter"),
+		wheels = wheels,
+	}
+end
+
+-- spinning, steering copies of the wheels (only you see these, nothing physical is touched)
+local function setupVisuals(state)
+	local rig = state.rig
+	local chassis = state.seat.CFrame * rig.seatToChassis
+	for _, part in state.model:GetDescendants() do
+		local index = part:IsA("BasePart") and part:GetAttribute("ChargerWheel")
+		local wheel = index and rig.wheels[index]
+		if wheel then
+			local wheelFrame = chassis * CFrame.new(wheel.center)
+			local copy = part:Clone()
+			if copy then
+				for _, child in copy:GetDescendants() do
+					if not (child:IsA("DataModelMesh") or child:IsA("Decal") or child:IsA("SurfaceAppearance")) then
+						child:Destroy()
+					end
+				end
+				copy.Anchored = true
+				copy.CanCollide = false
+				copy.CanTouch = false
+				copy.CanQuery = false
+				copy.Parent = state.folder
+				table.insert(state.visuals, {
+					part = copy,
+					wheel = index,
+					offset = wheelFrame:ToObjectSpace(part.CFrame),
+					spins = string.find(normalizedName(part), "caliper") == nil,
+				})
+				part.LocalTransparencyModifier = 1
+				state.hidden[part] = true
+				for _, child in part:GetChildren() do
+					if child:IsA("Decal") then
+						state.decals[child] = child.Transparency
+						child.Transparency = 1
+					end
+				end
+			end
+		end
+	end
+end
+
+local function updateVisuals(state, deltaTime)
+	local seat, rig = state.seat, state.rig
+	local spm = rig.studsPerMeter
+	local blend = 1 - math.exp(-deltaTime * 20)
+	local forwardSpeed = seat:GetAttribute("ForwardSpeed") or 0
+	local slip = (seat:GetAttribute("Slip") or 0) * (seat:GetAttribute("Direction") or 1)
+	local handbrake = seat:GetAttribute("Handbrake")
+	state.steer += ((seat:GetAttribute("Steer") or 0) - state.steer) * blend
+	for index, wheel in rig.wheels do
+		state.travel[index] += ((seat:GetAttribute("Travel" .. index) or 0) - state.travel[index]) * blend
+		local surfaceSpeed = forwardSpeed
+		if not wheel.front then
+			surfaceSpeed = if handbrake then 0 else forwardSpeed + slip
+		end
+		state.spin[index] = (state.spin[index] + surfaceSpeed * spm / wheel.radius * deltaTime) % (2 * math.pi)
+	end
+
+	local chassis = seat.CFrame * rig.seatToChassis
+	for _, visual in state.visuals do
+		local wheel = rig.wheels[visual.wheel]
+		local frame = chassis * CFrame.new(wheel.center + Vector3.new(0, state.travel[visual.wheel], 0))
+		if wheel.front then
+			frame *= CFrame.Angles(0, -state.steer, 0)
+		end
+		if visual.spins then
+			frame *= CFrame.Angles(-state.spin[visual.wheel], 0, 0)
+		end
+		visual.part.CFrame = frame * visual.offset
+	end
+end
+
+local function updateCamera(state, deltaTime)
+	local camera = workspace.CurrentCamera
+	local rig = state.rig
+	local spm = rig.studsPerMeter
+	local chassis = state.seat.CFrame * rig.seatToChassis
+	local mode = CAMERA_MODES[state.cameraMode]
+	local velocity = state.seat.AssemblyLinearVelocity
+	local flatVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+	local speed = flatVelocity.Magnitude / spm
+	local forward = chassis.LookVector
+	camera.CameraType = Enum.CameraType.Scriptable
+
+	for _, input in UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1) do
+		if input.KeyCode == Enum.KeyCode.Thumbstick2 and input.Position.Magnitude > 0.2 then
+			state.orbitYaw -= input.Position.X * 3 * deltaTime
+			state.orbitPitch += input.Position.Y * 1.8 * deltaTime
+			state.lastLook = os.clock()
+		end
+	end
+	if os.clock() - state.lastLook > 1.4 and speed > 2 then
+		local recenter = math.exp(-deltaTime * 3)
+		state.orbitYaw = wrapAngle(state.orbitYaw) * recenter
+		state.orbitPitch *= recenter
+	end
+	state.orbitPitch = math.clamp(state.orbitPitch, -0.8, 0.35)
+
+	local targetFieldOfView = 68 + math.clamp(speed / 75, 0, 1) * 18
+	camera.FieldOfView += (targetFieldOfView - camera.FieldOfView) * (1 - math.exp(-deltaTime * 4))
+
+	if mode.hood then
+		camera.CFrame = chassis
+			* CFrame.new(0, 1.3 * spm, -0.95 * spm)
+			* CFrame.Angles(0, state.orbitYaw, 0)
+			* CFrame.Angles(state.orbitPitch, 0, 0)
+		camera.Focus = camera.CFrame
+		return
+	end
+
+	local carYaw = headingOf(forward)
+	local followYaw = carYaw
+	if speed > 4 and flatVelocity:Dot(forward) > 0 then
+		followYaw = carYaw + wrapAngle(headingOf(flatVelocity) - carYaw) * 0.55
+	end
+	local follow = 1 - math.exp(-deltaTime * (3.5 + math.min(speed / 12, 2.5)))
+	state.cameraYaw += wrapAngle(followYaw - state.cameraYaw) * follow
+
+	local acceleration = (speed - state.cameraSpeed) / math.max(deltaTime, 1 / 240)
+	state.cameraSpeed = speed
+	state.surge += (math.clamp(acceleration * 0.07, -0.6, 0.8) - state.surge) * (1 - math.exp(-deltaTime * 3))
+
+	local rawTarget = chassis:PointToWorldSpace(Vector3.new(0, mode.height * spm, 0))
+	state.focusHeight = state.focusHeight or rawTarget.Y
+	state.focusHeight += (rawTarget.Y - state.focusHeight) * (1 - math.exp(-deltaTime * 11))
+	local target = Vector3.new(rawTarget.X, state.focusHeight, rawTarget.Z)
+
+	local rotation = CFrame.Angles(0, state.cameraYaw + state.orbitYaw, 0) * CFrame.Angles(mode.pitch + state.orbitPitch, 0, 0)
+	local distance = (mode.distance + math.min(speed * 0.018, 1) + state.surge) * spm
+	local position = target - rotation.LookVector * distance
+	local hit = workspace:Raycast(target, position - target, state.rayParameters)
+	if hit then
+		position = hit.Position + hit.Normal * 0.6
+	end
+	if speed > 40 then
+		local shake = math.min((speed - 40) / 50, 1) * 0.06
+		local now = os.clock() * 18
+		position += Vector3.new(math.noise(now, 0) * shake, math.noise(0, now) * shake, 0)
+	end
+	camera.CFrame = CFrame.lookAt(position, target + Vector3.new(0, 0.3 * spm, 0))
+	camera.Focus = CFrame.new(target)
+end
+
+local function createText(className, parent, position, size, text, textSize)
+	local label = Instance.new(className)
+	label.Position = position
+	label.Size = size
+	label.Text = text
+	label.TextSize = textSize
+	label.Font = Enum.Font.GothamBold
+	label.TextColor3 = Color3.fromRGB(240, 244, 250)
+	label.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+	label.BackgroundTransparency = if className == "TextButton" then 0.25 else 1
+	label.BorderSizePixel = 0
+	label.Parent = parent
+	if className == "TextButton" then
+		label.AutoButtonColor = true
+		label.Selectable = false
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 8)
+		corner.Parent = label
+	end
+	return label
+end
+
+local function act(action)
+	local remotes = ReplicatedStorage:FindFirstChild("ChargerRemotes")
+	if session and remotes then
+		remotes.Action:FireServer(session.seat, action)
+	end
+end
+
+local function cycleEngine()
+	act("engine")
+end
+
+local function cycleCamera()
+	if session then
+		session.cameraMode = session.cameraMode % #CAMERA_MODES + 1
+		session.orbitYaw = 0
+		session.orbitPitch = 0
+	end
+end
+
+local function toggleTraction()
+	act("traction")
+end
+
+local function exitCar()
+	act("exit")
+end
+
+local function resetCar()
+	act("flip")
+end
+
+local function createHud(state)
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "ChargerHud"
+	gui.ResetOnSpawn = false
+	gui.Parent = localPlayer:WaitForChild("PlayerGui")
+
+	local panel = Instance.new("Frame")
+	panel.AnchorPoint = Vector2.new(0.5, 1)
+	panel.Position = UDim2.new(0.5, 0, 1, -8)
+	panel.Size = UDim2.fromOffset(300, 108)
+	panel.BackgroundColor3 = Color3.fromRGB(12, 14, 18)
+	panel.BackgroundTransparency = 0.35
+	panel.BorderSizePixel = 0
+	panel.Parent = gui
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 12)
+	corner.Parent = panel
+
+	local speedLabel = createText("TextLabel", panel, UDim2.fromOffset(8, 4), UDim2.fromOffset(150, 40), "0 MPH", 30)
+	local gearLabel = createText("TextLabel", panel, UDim2.fromOffset(170, 4), UDim2.fromOffset(120, 40), "D1", 24)
+	local bar = Instance.new("Frame")
+	bar.Position = UDim2.fromOffset(12, 46)
+	bar.Size = UDim2.fromOffset(276, 6)
+	bar.BackgroundColor3 = Color3.fromRGB(50, 54, 64)
+	bar.BorderSizePixel = 0
+	bar.Parent = panel
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.fromScale(0, 1)
+	fill.BorderSizePixel = 0
+	fill.Parent = bar
+
+	local engineButton = createText("TextButton", panel, UDim2.fromOffset(8, 56), UDim2.fromOffset(284, 22), "", 12)
+	local cameraButton = createText("TextButton", panel, UDim2.fromOffset(8, 82), UDim2.fromOffset(90, 22), "CAM", 12)
+	local tractionButton = createText("TextButton", panel, UDim2.fromOffset(105, 82), UDim2.fromOffset(90, 22), "TC ON", 12)
+	local resetButton = createText("TextButton", panel, UDim2.fromOffset(202, 82), UDim2.fromOffset(90, 22), "FLIP", 12)
+	engineButton.Activated:Connect(cycleEngine)
+	cameraButton.Activated:Connect(cycleCamera)
+	tractionButton.Activated:Connect(toggleTraction)
+	resetButton.Activated:Connect(resetCar)
+
+	if UserInputService.TouchEnabled then
+		-- swap Roblox's thumbstick and jump button for arrows while driving
+		state.touchControlsWereEnabled = GuiService.TouchControlsEnabled
+		GuiService.TouchControlsEnabled = false
+
+		-- speedo moves to the top so it never sits under the arrows
+		panel.AnchorPoint = Vector2.new(0.5, 0)
+		panel.Position = UDim2.new(0.5, 0, 0, 4)
+
+		local size, gap = CONFIG.arrowSize, CONFIG.arrowGap
+		local near, far = CONFIG.arrowMargin, CONFIG.arrowMargin + size + gap
+		local low, high = CONFIG.arrowBottom, CONFIG.arrowBottom + size + gap
+
+		local function holdButton(name, text, side, x, y, textSize)
+			local button = createText("TextButton", gui, UDim2.new(side, x, 1, -y), UDim2.fromOffset(size, size), text, textSize)
+			button.Name = name
+			button.AnchorPoint = Vector2.new(side, 1)
+			button.BackgroundTransparency = CONFIG.arrowTransparency
+			button.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+					state.holds[input] = button
+					button.BackgroundTransparency = CONFIG.arrowPressedTransparency
+				end
+			end)
+		end
+
+		holdButton("left", "\u{25C4}", 0, near, low, CONFIG.arrowTextSize)
+		holdButton("right", "\u{25BA}", 0, far, low, CONFIG.arrowTextSize)
+		holdButton("gas", "\u{25B2}", 1, -near, high, CONFIG.arrowTextSize)
+		holdButton("brake", "\u{25BC}", 1, -near, low, CONFIG.arrowTextSize)
+		holdButton("handbrake", "E-BRAKE", 1, -far, low, 12)
+
+		-- the jump button is hidden, so this is the way out
+		local exitButton = createText("TextButton", gui, UDim2.new(0, near, 1, -high), UDim2.fromOffset(size, 36), "EXIT", 14)
+		exitButton.AnchorPoint = Vector2.new(0, 1)
+		exitButton.Activated:Connect(exitCar)
+	end
+
+	local warning = createText("TextLabel", gui, UDim2.new(0.5, -260, 0, if UserInputService.TouchEnabled then 118 else 70), UDim2.fromOffset(520, 40), "", 15)
+	warning.TextColor3 = Color3.fromRGB(255, 190, 90)
+	warning.TextWrapped = true
+	local debugLabel = createText("TextLabel", gui, UDim2.new(0.5, -300, 0, if UserInputService.TouchEnabled then 160 else 112), UDim2.fromOffset(600, 20), "", 13)
+	debugLabel.TextStrokeTransparency = 0.4
+
+	state.hud = { gui = gui, speed = speedLabel, gear = gearLabel, fill = fill, engine = engineButton, traction = tractionButton, warning = warning, debug = debugLabel }
+end
+
+local function updateHud(state)
+	local hud, seat = state.hud, state.seat
+	local function value(name, default)
+		local current = seat:GetAttribute(name)
+		if current == nil then
+			return default
+		end
+		return current
+	end
+	hud.speed.Text = string.format("%d MPH", math.floor(value("Speed", 0) * MPH_PER_METER_PER_SECOND + 0.5))
+	hud.gear.Text = if value("Direction", 1) < 0 then "R" else "D" .. value("Gear", 1)
+	local fraction = math.clamp(value("RPM", 0) / value("Redline", 6400), 0, 1)
+	hud.fill.Size = UDim2.fromScale(fraction, 1)
+	hud.fill.BackgroundColor3 = if fraction > 0.88 then Color3.fromRGB(255, 70, 60) else Color3.fromRGB(80, 170, 255)
+	hud.engine.Text = value("EngineName", "waiting for the server...")
+	hud.traction.Text = if value("Traction", true) then "TC ON" else "TC OFF"
+	hud.debug.Text = if CONFIG.showDebug
+		then string.format("server gets gas %.1f brake %.1f | wheels on ground %d/4", value("Gas", 0), value("Brake", 0), value("Grounded", 0))
+		else ""
+
+	-- say what is wrong instead of sitting at 0 MPH silently
+	local warning = ""
+	if not seat:GetAttribute("CarReady") then
+		if os.clock() - state.startedAt > 3 then
+			warning = "The server script isn't running this car. Check Output for a ChargerWeld error."
+		end
+	else
+		local forwardInput, reverseInput = readInput(state)
+		local ignored = (forwardInput > 0.5 and value("Gas", 0) == 0) or (reverseInput > 0.5 and value("Brake", 0) == 0)
+		if not ignored then
+			state.ignoredSince = nil
+		elseif not state.ignoredSince then
+			state.ignoredSince = os.clock()
+		elseif os.clock() - state.ignoredSince > 1.5 then
+			warning = "The server isn't receiving your input."
+		end
+	end
+	hud.warning.Text = warning
+end
+
+local function stopDriving()
+	local state = session
+	if not state then
+		return
+	end
+	session = nil
+	RunService:UnbindFromRenderStep("ChargerCamera")
+	ContextActionService:UnbindAction("ChargerHandbrake")
+	for _, connection in state.connections do
+		connection:Disconnect()
+	end
+	if state.humanoid.Parent then
+		state.humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+	end
+	state.folder:Destroy()
+	for part in state.hidden do
+		part.LocalTransparencyModifier = 0
+	end
+	for decal, transparency in state.decals do
+		decal.Transparency = transparency
+	end
+	state.hud.gui:Destroy()
+	UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	if state.touchControlsWereEnabled ~= nil then
+		GuiService.TouchControlsEnabled = state.touchControlsWereEnabled
+	end
+	local camera = workspace.CurrentCamera
+	camera.CameraType = Enum.CameraType.Custom
+	camera.CameraSubject = state.humanoid
+	camera.FieldOfView = state.originalFieldOfView
+end
+
+local function connectControls(state)
+	local connections = state.connections
+
+	ContextActionService:BindActionAtPriority("ChargerHandbrake", function()
+		return Enum.ContextActionResult.Sink
+	end, false, Enum.ContextActionPriority.High.Value + 10, Enum.KeyCode.Space, Enum.KeyCode.ButtonR1)
+
+	table.insert(connections, UserInputService.InputBegan:Connect(function(input, processed)
+		local key = input.KeyCode
+		if key == Enum.KeyCode.DPadUp then
+			cycleCamera()
+		elseif key == Enum.KeyCode.DPadLeft then
+			toggleTraction()
+		elseif key == Enum.KeyCode.DPadRight then
+			cycleEngine()
+		elseif key == Enum.KeyCode.DPadDown then
+			resetCar()
+		elseif key == Enum.KeyCode.ButtonA then
+			exitCar()
+		end
+		if processed then
+			return
+		end
+		if key == Enum.KeyCode.V then
+			cycleCamera()
+		elseif key == Enum.KeyCode.T then
+			toggleTraction()
+		elseif key == Enum.KeyCode.G then
+			cycleEngine()
+		elseif key == Enum.KeyCode.R then
+			resetCar()
+		elseif key == Enum.KeyCode.F then
+			exitCar()
+		elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+			state.mouseLook = true
+			UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+		elseif input.UserInputType == Enum.UserInputType.Touch and input.Position.X > workspace.CurrentCamera.ViewportSize.X * 0.45 then
+			state.lookTouch = input
+		end
+	end))
+
+	table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+		local sensitivity = nil
+		if state.mouseLook and input.UserInputType == Enum.UserInputType.MouseMovement then
+			sensitivity = 0.005
+		elseif input == state.lookTouch then
+			sensitivity = 0.007
+		end
+		if sensitivity then
+			state.orbitYaw -= input.Delta.X * sensitivity
+			state.orbitPitch -= input.Delta.Y * sensitivity
+			state.lastLook = os.clock()
+		end
+	end))
+
+	table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+		for held, button in state.holds do
+			if held == input or (held.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1) then
+				button.BackgroundTransparency = CONFIG.arrowTransparency
+				state.holds[held] = nil
+			end
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			state.mouseLook = false
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		elseif input == state.lookTouch then
+			state.lookTouch = nil
+		end
+	end))
+end
+
+local function carModelOf(seat)
+	local ancestor = seat.Parent
+	while ancestor and ancestor ~= workspace do
+		if ancestor:FindFirstChild("Wheels") then
+			return ancestor
+		end
+		ancestor = ancestor.Parent
+	end
+	return seat:FindFirstAncestorOfClass("Model")
+end
+
+local function startDriving(seat, humanoid)
+	local model = carModelOf(seat)
+	if not model then
+		return
+	end
+	local character = humanoid.Parent
+	local state = {
+		seat = seat,
+		model = model,
+		humanoid = humanoid,
+		character = character,
+		holds = {},
+		connections = {},
+		visuals = {},
+		hidden = {},
+		decals = {},
+		spin = { 0, 0, 0, 0 },
+		travel = { 0, 0, 0, 0 },
+		steer = 0,
+		cameraMode = 1,
+		cameraYaw = headingOf(seat.CFrame.LookVector),
+		cameraSpeed = 0,
+		surge = 0,
+		orbitYaw = 0,
+		orbitPitch = 0,
+		lastLook = 0,
+		originalFieldOfView = workspace.CurrentCamera.FieldOfView,
+		startedAt = os.clock(),
+	}
+	session = state
+
+	state.folder = Instance.new("Folder")
+	state.folder.Name = "ChargerWheelVisuals"
+	state.folder.Parent = workspace
+	state.rayParameters = RaycastParams.new()
+	state.rayParameters.FilterType = Enum.RaycastFilterType.Exclude
+	state.rayParameters.FilterDescendantsInstances = { model, character, state.folder }
+	state.rayParameters.RespectCanCollide = true
+
+	createHud(state)
+	connectControls(state)
+	-- Space is the handbrake, so it must not throw you out (F, EXIT or gamepad A do)
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+
+	table.insert(state.connections, RunService.Heartbeat:Connect(function()
+		local remotes = ReplicatedStorage:FindFirstChild("ChargerRemotes")
+		if remotes then
+			remotes.Input:FireServer(seat, readInput(state))
+		end
+	end))
+
+	RunService:BindToRenderStep("ChargerCamera", Enum.RenderPriority.Camera.Value + 1, function(deltaTime)
+		if session ~= state then
+			return
+		end
+		if not seat.Parent then
+			stopDriving()
+			return
+		end
+		if not state.rig then
+			state.rig = readRig(seat)
+			if state.rig then
+				setupVisuals(state)
+				state.cameraYaw = headingOf((seat.CFrame * state.rig.seatToChassis).LookVector)
+			end
+		end
+		if state.rig then
+			updateVisuals(state, deltaTime)
+			updateCamera(state, deltaTime)
+		end
+		updateHud(state)
+	end)
+end
+
+local function watchCharacter(character)
+	stopDriving()
+	local humanoid = character:WaitForChild("Humanoid")
+
+	local function refresh()
+		local seat = humanoid.SeatPart
+		if session and session.seat == seat then
+			return
+		end
+		stopDriving()
+		if seat and seat.Name == "DriveSeat" and seat:IsA("VehicleSeat") then
+			startDriving(seat, humanoid)
+		end
+	end
+
+	table.insert(scriptConnections, humanoid:GetPropertyChangedSignal("SeatPart"):Connect(refresh))
+	table.insert(scriptConnections, humanoid.Seated:Connect(function()
+		task.defer(refresh)
+	end))
+	table.insert(scriptConnections, humanoid.Died:Connect(stopDriving))
+	refresh()
+end
+
+table.insert(scriptConnections, localPlayer.CharacterAdded:Connect(watchCharacter))
+if localPlayer.Character then
+	task.spawn(watchCharacter, localPlayer.Character)
+end
+
+-- running the script again removes the old copy first
+_G.ChargerDriveStop = function()
+	for _, connection in scriptConnections do
+		connection:Disconnect()
+	end
+	stopDriving()
+end
